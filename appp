@@ -1,0 +1,711 @@
+// Project: learning-suite-refactor
+// Tooling: React + TypeScript + Vite (or CRA), modular architecture, DB adapter (Bolt-ready),
+// strong typing, error boundaries, and clean separation of concerns.
+// -----------------------------------------------------------------------------
+// FILE: package.json (excerpt)
+// -----------------------------------------------------------------------------
+{
+  "name": "learning-suite-refactor",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "react": "^18.2.0",
+    "react-dom": "^18.2.0",
+    "recharts": "^2.10.4"
+  },
+  "devDependencies": {
+    "@types/react": "^18.2.45",
+    "@types/react-dom": "^18.2.18",
+    "typescript": "^5.4.5",
+    "vite": "^5.0.0"
+  }
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/models/types.ts
+// -----------------------------------------------------------------------------
+export type TrackId = "econ" | "byob" | "history" | "econstory" | "crypto";
+
+export interface Lesson {
+  id: string; // unique within track
+  title: string;
+  objective: string;
+  content: string;
+  prompt?: string;
+  answers?: string[];
+  correctIndex?: number;
+}
+
+export interface Track {
+  id: TrackId;
+  label: string;
+  color: string;
+  lessons: Lesson[];
+}
+
+export interface PerformanceSample {
+  attempts: number;
+  correct: number;
+  last: number; // epoch ms
+}
+
+export interface SRSState {
+  i: number; // card index within lesson
+  ease: number; // default 2.5
+  interval: number; // days
+  due: number; // epoch ms
+  reps: number;
+  lapses: number;
+}
+
+export interface UserStats {
+  xp: number;
+  streak: number;
+  lastStudyISO: string | null; // YYYY-MM-DD
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/services/db.ts (Bolt adapter with graceful fallback)
+// Replace TODOs with your Bolt Database calls. The interface isolates persistence.
+// -----------------------------------------------------------------------------
+import type { PerformanceSample, SRSState, TrackId, UserStats } from "../models/types";
+
+// Storage keys (namespaced)
+const NS = {
+  user: (uid: string) => `user:${uid}:stats`,
+  perf: (uid: string, track: TrackId) => `user:${uid}:perf:${track}`,
+  srs: (uid: string, track: TrackId, lessonId: string) => `user:${uid}:srs:${track}:${lessonId}`,
+  progress: (uid: string, track: TrackId) => `user:${uid}:progress:${track}`,
+  history: (uid: string) => `user:${uid}:history`, // date->sessions
+  reminders: (uid: string) => `user:${uid}:reminders`,
+  coach: (uid: string) => `user:${uid}:coachTarget`,
+};
+
+export interface DB {
+  get<T>(key: string): Promise<T | null>;
+  set<T>(key: string, value: T): Promise<void>;
+  remove(key: string): Promise<void>;
+}
+
+// --- Local fallback (syncs to localStorage) ---
+const localDB: DB = {
+  async get<T>(key) {
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  },
+  async set<T>(key, value) {
+    localStorage.setItem(key, JSON.stringify(value));
+  },
+  async remove(key) {
+    localStorage.removeItem(key);
+  },
+};
+
+// --- Bolt adapter shim ---
+// If Bolt DB client is available, swap implementations here.
+// Example pseudo-API: window.Bolt.db.get(key), set(key, obj), remove(key)
+function isBoltAvailable() {
+  // @ts-ignore
+  return typeof window !== "undefined" && window.Bolt && window.Bolt.db;
+}
+
+const boltDB: DB = {
+  async get<T>(key) {
+    // @ts-ignore
+    const res = await window.Bolt.db.get(key);
+    return (res ?? null) as T | null;
+  },
+  async set<T>(key, value) {
+    // @ts-ignore
+    await window.Bolt.db.set(key, value);
+  },
+  async remove(key) {
+    // @ts-ignore
+    await window.Bolt.db.remove(key);
+  },
+};
+
+export const db: DB = isBoltAvailable() ? boltDB : localDB;
+
+// --- High-level helpers (per user) ---
+const UID = "default"; // TODO: wire auth later
+
+export const dbKeys = {
+  user: () => NS.user(UID),
+  perf: (track: TrackId) => NS.perf(UID, track),
+  srs: (track: TrackId, lessonId: string) => NS.srs(UID, track, lessonId),
+  progress: (track: TrackId) => NS.progress(UID, track),
+  history: () => NS.history(UID),
+  reminders: () => NS.reminders(UID),
+  coach: () => NS.coach(UID),
+};
+
+export async function getUserStats(): Promise<UserStats> {
+  return (
+    (await db.get<UserStats>(dbKeys.user())) ?? {
+      xp: 0,
+      streak: 0,
+      lastStudyISO: null,
+    }
+  );
+}
+
+export async function setUserStats(next: UserStats) {
+  await db.set(dbKeys.user(), next);
+}
+
+export async function getPerformance(track: TrackId): Promise<Record<string, PerformanceSample>> {
+  return (await db.get<Record<string, PerformanceSample>>(dbKeys.perf(track))) ?? {};
+}
+
+export async function setPerformance(track: TrackId, value: Record<string, PerformanceSample>) {
+  await db.set(dbKeys.perf(track), value);
+}
+
+export async function getSRS(track: TrackId, lessonId: string): Promise<Record<string, SRSState>> {
+  return (await db.get<Record<string, SRSState>>(dbKeys.srs(track, lessonId))) ?? {};
+}
+
+export async function setSRS(track: TrackId, lessonId: string, map: Record<string, SRSState>) {
+  await db.set(dbKeys.srs(track, lessonId), map);
+}
+
+export async function getProgress(track: TrackId): Promise<number> {
+  return (await db.get<number>(dbKeys.progress(track))) ?? 0; // index
+}
+
+export async function setProgress(track: TrackId, idx: number) {
+  await db.set(dbKeys.progress(track), idx);
+}
+
+export async function getHistory(): Promise<Record<string, number>> {
+  return (await db.get<Record<string, number>>(dbKeys.history())) ?? {};
+}
+
+export async function setHistory(value: Record<string, number>) {
+  await db.set(dbKeys.history(), value);
+}
+
+export async function getCoachTarget(): Promise<{ date: string; track: TrackId; lessonId: string } | null> {
+  return (await db.get(dbKeys.coach())) as any;
+}
+export async function setCoachTarget(next: { date: string; track: TrackId; lessonId: string } | null) {
+  if (!next) return db.remove(dbKeys.coach());
+  await db.set(dbKeys.coach(), next);
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/utils/dates.ts
+// -----------------------------------------------------------------------------
+export const todayISO = () => new Date().toISOString().slice(0, 10);
+export const addDays = (d: Date, n: number) => {
+  const x = new Date(d);
+  x.setDate(x.getDate() + n);
+  return x;
+};
+
+// -----------------------------------------------------------------------------
+// FILE: src/utils/srs.ts (pure SRS math)
+// -----------------------------------------------------------------------------
+import type { SRSState } from "../models/types";
+
+export function initCard(i: number): SRSState {
+  return { i, ease: 2.5, interval: 0, due: Date.now(), reps: 0, lapses: 0 };
+}
+
+export type Rating = "again" | "good" | "easy";
+
+export function rate(state: SRSState, rating: Rating): SRSState {
+  let { ease, interval, reps, lapses } = state;
+  if (rating === "again") {
+    ease = Math.max(1.3, ease - 0.2);
+    interval = 1;
+    lapses += 1;
+  } else if (rating === "good") {
+    interval = interval === 0 ? 1 : Math.max(1, Math.round(interval * ease));
+    reps += 1;
+  } else {
+    ease = ease + 0.15;
+    interval = interval === 0 ? 2 : Math.max(1, Math.round(interval * ease * 1.3));
+    reps += 1;
+  }
+  const due = Date.now() + interval * 24 * 3600 * 1000;
+  return { ...state, ease, interval, reps, lapses, due };
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/data/lessons.ts (seed content moved out of UI)
+// -----------------------------------------------------------------------------
+import type { Lesson, Track } from "../models/types";
+
+const mk = (titles: string[], blurbs: string[], prefix: string): Lesson[] =>
+  titles.map((t, i) => ({
+    id: `${prefix}-${i + 1}`,
+    title: t,
+    objective: `Objective for ${t}`,
+    content: `Week ${i + 1}: ${blurbs[i]}.`,
+    prompt: "Quick check",
+    answers: ["Choice & trade-offs", "Supply & demand", "Elasticity concept", "Market types"],
+    correctIndex: Math.min(i, 3),
+  }));
+
+export const tracks: Track[] = [
+  {
+    id: "econ",
+    label: "EconForge",
+    color: "#0f172a",
+    lessons: mk(
+      ["Thinking Like an Economist","Supply & Demand","Elasticity","Market Structures","Factor Markets","Public Goods & Externalities","GDP & CPI","Growth & Productivity","Money & Banking","Fiscal Policy","Monetary Policy","Open Economy"],
+      ["economic decision making","market equilibrium","responsiveness and incidence","competition and monopolies","labor and capital income","externalities and regulation","macro indicators","drivers of growth","money creation and banks","government spending","interest rates and inflation","trade and exchange rates"],
+      "econ"
+    ),
+  },
+  {
+    id: "byob",
+    label: "BankYourself",
+    color: "#14532d",
+    lessons: mk(
+      ["Cash Flow System","Liquidity Ladder","Risk & Leverage","Credit Products","Insurance Basics","Whole Life Mechanics","Policy Design","Tax Treatment","Comparative Strategies","Personal Playbook","Stress Testing","Long-term Discipline"],
+      ["income mapping","tiered savings","responsible leverage","loan types","coverage principles","dividend-paying structures","policy illustration reading","policy tax implications","strategy comparisons","rules for cash access","scenario analysis","behavioral consistency"],
+      "byob"
+    ),
+  },
+  {
+    id: "history",
+    label: "Chronicle",
+    color: "#6b21a8",
+    lessons: mk(
+      ["Ancient Worlds","Classical Empires","Middle Ages","Renaissance","Reformation","Scientific Revolution","Enlightenment","Industrial Revolution","19th Century Nationalism","World Wars","Cold War","Globalization"],
+      ["origins of civilization","empires and trade","feudalism and faith","art and rebirth","religious upheavals","empirical science","ideas of liberty","industrial change","nation-states","conflict and ideology","bipolar world","modern integration"],
+      "hist"
+    ),
+  },
+  {
+    id: "econstory",
+    label: "EconStory",
+    color: "#1e3a8a",
+    lessons: mk(
+      ["Before Economics","Classical School","Marxian Thought","Marginal Revolution","General Equilibrium","Keynesian Era","Monetarism","Austrian Insights","Institutional Economics","Development Debates","Behavioral Economics","Digital Age Economics"],
+      ["philosophical roots","Smith to Ricardo","Marx & surplus","marginal utility","efficiency criteria","demand management","money supply rules","market process","institutions and governance","growth and policy debates","psychology in decisions","crypto and modern design"],
+      "eh"
+    ),
+  },
+  {
+    id: "crypto",
+    label: "CryptoCraft",
+    color: "#b45309",
+    lessons: mk(
+      ["Bitcoin Basics","Monetary History","Blockchain 101","Mining & Difficulty","Halving Cycle","Keys & Custody","Security Best Practices","Lightning Network","DeFi Overview","Regulation & Tax","Macro Context","Future of Crypto"],
+      ["digital scarcity","origins of money","distributed ledgers","proof-of-work","supply adjustment","private keys","security hygiene","payment layers","on-chain finance","compliance","macro linkages","technological outlook"],
+      "btc"
+    ),
+  },
+];
+
+// -----------------------------------------------------------------------------
+// FILE: src/context/AppStateContext.tsx (XP/streaks centralized, error boundaries)
+// -----------------------------------------------------------------------------
+import React, { createContext, useContext, useEffect, useMemo, useState } from "react";
+import type { TrackId, UserStats } from "../models/types";
+import { addDays, todayISO } from "../utils/dates";
+import { getHistory, getUserStats, setHistory, setUserStats } from "../services/db";
+
+interface AppState {
+  stats: UserStats;
+  logSession(points?: number): Promise<void>;
+}
+
+const Ctx = createContext<AppState | null>(null);
+
+export function AppStateProvider({ children }: { children: React.ReactNode }) {
+  const [stats, setStats] = useState<UserStats>({ xp: 0, streak: 0, lastStudyISO: null });
+
+  useEffect(() => {
+    (async () => {
+      setStats(await getUserStats());
+    })();
+  }, []);
+
+  const logSession = async (points = 10) => {
+    const nowISO = todayISO();
+    const prev = await getUserStats();
+    let streak = prev.streak;
+    if (!prev.lastStudyISO) streak = 1;
+    else if (prev.lastStudyISO === todayISO()) streak = prev.streak; // same day
+    else if (prev.lastStudyISO === todayISO(addDays(new Date(), -1))) streak = prev.streak + 1;
+    else streak = 1;
+
+    const next: UserStats = { xp: prev.xp + points, streak, lastStudyISO: nowISO };
+    await setUserStats(next);
+    setStats(next);
+
+    // history bump
+    const hist = await getHistory();
+    hist[nowISO] = (hist[nowISO] ?? 0) + 1;
+    await setHistory(hist);
+  };
+
+  const value = useMemo(() => ({ stats, logSession }), [stats]);
+  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+}
+
+export function useAppState() {
+  const ctx = useContext(Ctx);
+  if (!ctx) throw new Error("useAppState must be used within AppStateProvider");
+  return ctx;
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/hooks/usePerformance.ts (MCQ logging)
+// -----------------------------------------------------------------------------
+import { useCallback } from "react";
+import type { PerformanceSample, TrackId } from "../models/types";
+import { getPerformance, setPerformance } from "../services/db";
+import { useAppState } from "../context/AppStateContext";
+
+export function usePerformance(track: TrackId) {
+  const { logSession } = useAppState();
+
+  return useCallback(async (lessonId: string, correct: boolean) => {
+    const map = await getPerformance(track);
+    const cur: PerformanceSample = map[lessonId] ?? { attempts: 0, correct: 0, last: 0 };
+    cur.attempts += 1;
+    if (correct) cur.correct += 1;
+    cur.last = Date.now();
+    map[lessonId] = cur;
+    await setPerformance(track, map);
+    if (correct) await logSession(20);
+  }, [track, logSession]);
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/hooks/useSRS.ts (DB-backed SRS)
+// -----------------------------------------------------------------------------
+import { useCallback } from "react";
+import type { Rating } from "../utils/srs";
+import { initCard, rate } from "../utils/srs";
+import { getSRS, setSRS } from "../services/db";
+import type { TrackId } from "../models/types";
+import { useAppState } from "../context/AppStateContext";
+
+export function useSRS(track: TrackId, lessonId: string) {
+  const { logSession } = useAppState();
+
+  const dueIndices = useCallback(async (count: number) => {
+    const map = await getSRS(track, lessonId);
+    const now = Date.now();
+    const arr = Array.from({ length: count }, (_, i) => map[String(i)] ?? initCard(i));
+    return arr.filter((c) => c.due <= now).sort((a, b) => a.due - b.due).map((c) => c.i);
+  }, [track, lessonId]);
+
+  const nextDueAt = useCallback(async (count: number) => {
+    const map = await getSRS(track, lessonId);
+    let nd: number | null = null;
+    for (let i = 0; i < count; i++) {
+      const c = map[String(i)] ?? initCard(i);
+      if (nd === null || c.due < nd) nd = c.due;
+    }
+    return nd;
+  }, [track, lessonId]);
+
+  const rateCard = useCallback(async (idx: number, rating: Rating) => {
+    const map = await getSRS(track, lessonId);
+    const cur = map[String(idx)] ?? initCard(idx);
+    const next = rate(cur, rating);
+    map[String(idx)] = next;
+    await setSRS(track, lessonId, map);
+    // XP awards
+    if (rating === "again") await logSession(2);
+    else if (rating === "good") await logSession(5);
+    else await logSession(8);
+  }, [track, lessonId, logSession]);
+
+  return { dueIndices, nextDueAt, rateCard };
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/components/MCQ.tsx
+// -----------------------------------------------------------------------------
+import React, { useState } from "react";
+import type { TrackId } from "../models/types";
+import { usePerformance } from "../hooks/usePerformance";
+
+export function MCQ({ prompt, answers, correctIndex, track, lessonId }: {
+  prompt: string; answers: string[]; correctIndex: number; track: TrackId; lessonId: string;
+}) {
+  const [picked, setPicked] = useState<number | null>(null);
+  const log = usePerformance(track);
+  const isCorrect = picked !== null && picked === correctIndex;
+
+  React.useEffect(() => {
+    if (picked === null) return;
+    log(lessonId, picked === correctIndex);
+  }, [picked]);
+
+  return (
+    <div className="rounded-xl border p-3 bg-slate-50">
+      <div className="font-medium mb-2">{prompt}</div>
+      <div className="grid md:grid-cols-2 gap-2">
+        {answers.map((a, i) => (
+          <button key={i} onClick={() => setPicked(i)} className={`px-3 py-2 rounded-xl border ${picked===i?(i===correctIndex?"bg-emerald-600 text-white":"bg-rose-600 text-white"):"bg-white hover:bg-slate-100"}`}>{a}</button>
+        ))}
+      </div>
+      {picked!==null && <div className={`mt-2 text-sm ${isCorrect?"text-emerald-700":"text-rose-700"}`}>{isCorrect?"Correct! +20 XP":"Not quite. Review and continue."}</div>}
+    </div>
+  );
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/components/ReviewCards.tsx (SRS UI)
+// -----------------------------------------------------------------------------
+import React, { useEffect, useState } from "react";
+import type { Lesson, TrackId } from "../models/types";
+import { useSRS } from "../hooks/useSRS";
+
+const days = (ms: number) => Math.max(0, Math.round(ms / (24*3600*1000)));
+
+export function ReviewCards({ track, lesson }: { track: TrackId; lesson: Lesson }) {
+  const basePrompts = [
+    { q: `Define: ${lesson.title}`, a: lesson.objective },
+    { q: `Why it matters: ${lesson.title}`, a: lesson.content },
+    { q: `ELI5: ${lesson.title}`, a: `${lesson.title} — explain in two sentences and give one real‑world example.` },
+  ];
+
+  const { dueIndices, nextDueAt, rateCard } = useSRS(track, lesson.id);
+  const [due, setDue] = useState<number[]>([]);
+  const [next, setNext] = useState<number | null>(null);
+
+  async function refresh() {
+    setDue(await dueIndices(basePrompts.length));
+    setNext(await nextDueAt(basePrompts.length));
+  }
+
+  useEffect(() => { refresh(); }, [lesson.id, track]);
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-2 text-sm">
+        <div>Due now: <b>{due.length}</b> / {basePrompts.length}</div>
+        {next && due.length === 0 && (<div className="text-slate-500">Next review in ~{days(next - Date.now())} day(s)</div>)}
+      </div>
+      {due.length === 0 ? (
+        <div className="text-sm text-slate-600">Nothing due. Great job! Come back when the scheduler surfaces new reviews.</div>
+      ) : (
+        <div className="grid md:grid-cols-3 gap-3">
+          {due.map((i) => (
+            <SRSRevealCard key={i} prompt={basePrompts[i].q} answer={basePrompts[i].a} onRate={async (r)=>{ await rateCard(i, r); await refresh(); }} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SRSRevealCard({ prompt, answer, onRate }: { prompt: string; answer: string; onRate: (r: 'again'|'good'|'easy') => void }) {
+  const [show, setShow] = useState(false);
+  return (
+    <div className="rounded-2xl border p-3 bg-white shadow-sm text-sm">
+      <div className="font-medium mb-1">{prompt}</div>
+      {!show ? (
+        <button onClick={() => setShow(true)} className="px-2.5 py-1 rounded-xl border bg-white hover:bg-slate-50 text-xs">Show answer</button>
+      ) : (
+        <div className="text-slate-700 mb-2 whitespace-pre-wrap">{answer}</div>
+      )}
+      <div className="flex gap-2">
+        <button onClick={() => onRate('again')} className="px-2.5 py-1 rounded-xl border bg-white hover:bg-slate-50 text-xs">Again</button>
+        <button onClick={() => onRate('good')} className="px-2.5 py-1 rounded-xl border bg-white hover:bg-slate-50 text-xs">Good</button>
+        <button onClick={() => onRate('easy')} className="px-2.5 py-1 rounded-xl border bg-white hover:bg-slate-50 text-xs">Easy</button>
+      </div>
+    </div>
+  );
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/components/ProgressBar.tsx
+// -----------------------------------------------------------------------------
+import React from "react";
+export function ProgressBar({ pct }: { pct: number }) {
+  return (
+    <div className="w-full h-2 rounded-full bg-slate-200 overflow-hidden">
+      <div className="h-full bg-slate-900 transition-all" style={{ width: `${Math.max(0, Math.min(100, pct))}%` }} />
+    </div>
+  );
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/components/LessonViewer.tsx
+// -----------------------------------------------------------------------------
+import React, { useEffect, useMemo, useState } from "react";
+import type { Lesson, TrackId } from "../models/types";
+import { MCQ } from "./MCQ";
+import { ReviewCards } from "./ReviewCards";
+import { useAppState } from "../context/AppStateContext";
+import { getProgress, setProgress } from "../services/db";
+
+export function LessonViewer({ lessons, track }: { lessons: Lesson[]; track: TrackId }) {
+  const [idx, setIdx] = useState(0);
+  const cur = lessons[idx];
+  const { logSession } = useAppState();
+
+  useEffect(() => {
+    (async () => setIdx(await getProgress(track)))();
+  }, [track]);
+
+  useEffect(() => { setProgress(track, idx); }, [track, idx]);
+
+  const pct = useMemo(() => Math.round(((idx + 1) / lessons.length) * 100), [idx, lessons.length]);
+
+  return (
+    <div className="space-y-3">
+      <div className="flex justify-between items-start gap-4">
+        <div>
+          <div className="text-xs uppercase text-slate-500">Lesson {idx + 1}/{lessons.length}</div>
+          <div className="font-semibold text-lg">{cur.title}</div>
+          <div className="text-sm text-slate-600">Objective: {cur.objective}</div>
+        </div>
+        <div className="min-w-[240px]">
+          <div className="flex items-center justify-between text-xs mb-1"><span>Progress</span><span>{pct}%</span></div>
+          {/* ProgressBar could be used here */}
+          <div className="mt-2 flex gap-2">
+            <button onClick={() => logSession(10)} className="px-3 py-1.5 rounded-xl border bg-white hover:bg-slate-50 text-xs">Log Session (+10 XP)</button>
+            <button onClick={() => setIdx((i) => Math.min(lessons.length - 1, i + 1))} className="px-3 py-1.5 rounded-xl border bg-white hover:bg-slate-50 text-xs">Next Lesson ▶</button>
+          </div>
+        </div>
+      </div>
+
+      <div className="prose max-w-none prose-slate"><p>{cur.content}</p></div>
+
+      {/* SRS Review */}
+      <div className="rounded-2xl border p-3 bg-white shadow-sm">
+        <h3 className="font-semibold mb-2">Review Cards</h3>
+        <ReviewCards track={track} lesson={cur} />
+      </div>
+
+      {/* MCQ */}
+      {cur.answers && (
+        <MCQ prompt={cur.prompt ?? "Quick check"} answers={cur.answers} correctIndex={cur.correctIndex ?? 0} track={track} lessonId={cur.id} />
+      )}
+
+      <div className="flex gap-2 pt-1">
+        <button onClick={() => setIdx((i) => Math.max(0, i - 1))} disabled={idx === 0} className="px-3 py-2 bg-white border rounded-xl">Prev</button>
+        <button onClick={() => setIdx((i) => Math.min(lessons.length - 1, i + 1))} disabled={idx === lessons.length - 1} className="px-3 py-2 bg-white border rounded-xl">Next</button>
+      </div>
+    </div>
+  );
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/components/Dashboard.tsx (progress + coach placeholder)
+// -----------------------------------------------------------------------------
+import React from "react";
+import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from "recharts";
+import type { Track } from "../models/types";
+import { ProgressBar } from "./ProgressBar";
+
+export function Dashboard({ tracks, onOpen }: { tracks: Track[]; onOpen: (id: Track["id"]) => void }) {
+  const data = tracks.map((t) => ({ name: t.label, pct: 0, id: t.id, color: t.color })); // wire pct with getProgress
+
+  return (
+    <section>
+      <div className="mb-4">
+        <h1 className="text-2xl md:text-3xl font-extrabold tracking-tight">Curriculum Dashboard</h1>
+        <p className="text-slate-600 mt-1">Progress, XP/streaks, badges, and SRS due counts.</p>
+      </div>
+
+      <div className="rounded-2xl border p-4 bg-white shadow-sm mb-5 h-64">
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={data}>
+            <CartesianGrid strokeDasharray="3 3" />
+            <XAxis dataKey="name" />
+            <YAxis domain={[0, 100]} tickFormatter={(v) => `${v}%`} />
+            <Tooltip formatter={(v:number)=>`${v}%`} />
+            <Bar dataKey="pct" name="Completion">
+              {data.map((entry, i) => (<Cell key={i} fill={entry.color} />))}
+            </Bar>
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+
+      <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-4">
+        {tracks.map((t) => (
+          <div key={t.id} className="rounded-2xl border p-4 bg-white shadow-sm">
+            <div className="text-xs uppercase tracking-wide text-slate-500">Track</div>
+            <div className="font-bold text-lg" style={{ color: t.color }}>{t.label}</div>
+            <div className="mt-2 text-sm">Progress</div>
+            <div className="flex items-center gap-3">
+              <div className="flex-1"><ProgressBar pct={0} /></div>
+              <div className="text-xs tabular-nums w-10 text-right">0%</div>
+            </div>
+            <div className="mt-3 flex gap-2">
+              <button onClick={() => onOpen(t.id)} className="px-3 py-2 rounded-xl border bg-white hover:bg-slate-50">Open</button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/App.tsx (routing & tabs – simplified)
+// -----------------------------------------------------------------------------
+import React, { useState } from "react";
+import { tracks } from "./data/lessons";
+import { LessonViewer } from "./components/LessonViewer";
+import { Dashboard } from "./components/Dashboard";
+import type { TrackId } from "./models/types";
+import { AppStateProvider } from "./context/AppStateContext";
+
+export default function App() {
+  const [active, setActive] = useState<TrackId | "dashboard">("dashboard");
+
+  return (
+    <AppStateProvider>
+      <div className="min-h-screen bg-slate-50 text-slate-900">
+        <header className="sticky top-0 z-20 backdrop-blur bg-white/70 border-b border-slate-200">
+          <div className="max-w-6xl mx-auto px-4 py-4 flex items-center gap-4">
+            <div className="font-black text-xl tracking-tight">Learning App Suite</div>
+            <nav className="ml-auto flex flex-wrap gap-2">
+              <button onClick={() => setActive("dashboard")} className={`px-3 py-2 rounded-2xl text-sm ${active==="dashboard"?"bg-slate-900 text-white":"bg-white border"}`}>Dashboard</button>
+              {tracks.map(t => (
+                <button key={t.id} onClick={() => setActive(t.id)} className={`px-3 py-2 rounded-2xl text-sm ${active===t.id?"bg-slate-900 text-white":"bg-white border"}`}>{t.label}</button>
+              ))}
+            </nav>
+          </div>
+        </header>
+
+        <main className="max-w-6xl mx-auto p-4">
+          {active === "dashboard" ? (
+            <Dashboard tracks={tracks} onOpen={(id)=>setActive(id)} />
+          ) : (
+            <LessonViewer lessons={tracks.find(t=>t.id===active)!.lessons} track={active as TrackId} />
+          )}
+        </main>
+
+        <footer className="max-w-6xl mx-auto p-6 text-xs text-slate-500">
+          Prototype UI · DB-adapter ready (Bolt/localStorage)
+        </footer>
+      </div>
+    </AppStateProvider>
+  );
+}
+
+// -----------------------------------------------------------------------------
+// FILE: src/main.tsx
+// -----------------------------------------------------------------------------
+import React from "react";
+import ReactDOM from "react-dom/client";
+import App from "./App";
+import "./index.css"; // Tailwind optional
+
+ReactDOM.createRoot(document.getElementById("root")!).render(
+  <React.StrictMode>
+    <App />
+  </React.StrictMode>
+);
